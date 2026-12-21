@@ -79,6 +79,59 @@ function sanitizeString(val: unknown, maxLen: number): string {
   return val.trim().slice(0, maxLen);
 }
 
+async function generateWithGroq(
+  systemInstruction: string,
+  messages: ChatMessageInput[]
+): Promise<string> {
+  const apiKey = process.env.GROQ_API_KEY?.trim();
+  const model = process.env.GROQ_MODEL?.trim() || 'openai/gpt-oss-120b';
+
+  if (!apiKey) {
+    throw new Error('GROQ_API_KEY is not configured');
+  }
+
+  const response = await fetch(
+    'https://api.groq.com/openai/v1/chat/completions',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          ...messages.map((m) => ({
+            role: m.role === 'assistant' ? 'assistant' : 'user',
+            content: m.content,
+          })),
+        ],
+        temperature: 0.7,
+        max_completion_tokens: 2048,
+      }),
+      signal: AbortSignal.timeout(30000),
+    }
+  );
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(`Groq API error ${response.status}: ${errorText}`);
+  }
+
+  const data = await response.json() as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+
+  const reply = data.choices?.[0]?.message?.content?.trim();
+
+  if (!reply) {
+    throw new Error('Groq returned an empty response');
+  }
+
+  return reply;
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '16mb' }));
@@ -103,14 +156,7 @@ async function startServer() {
   });
 
   // 2. SHREE AI Assistant (Marathi, Hindi & English Customer Support + Civil/Design Guidance)
-  app.post('/api/ai/assistant', async (req: Request, res: Response) => {
-    const ai = getGeminiClient();
-    if (!ai) {
-      return res.status(503).json({
-        error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets to activate live AI responses.',
-      });
-    }
-
+  const ai = getGeminiClient();
     const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
     const language = sanitizeString(req.body?.language, 10) || 'en';
     const projectContext = sanitizeString(req.body?.projectContext, 800);
@@ -169,6 +215,8 @@ ${projectContext ? `\nAdditional context from user's workspace:\n${projectContex
     }));
 
     try {
+  if (ai) {
+    try {
       const response = await generateWithRetry(() =>
         ai.models.generateContent({
           model: MODEL_NAME,
@@ -179,13 +227,32 @@ ${projectContext ? `\nAdditional context from user's workspace:\n${projectContex
         })
       );
 
-      return res.json({
-        reply: response.text ?? 'I could not generate a response right now. Please try rephrasing your question.',
-      });
-    } catch (err) {
-      return handleAiError(res, err, 'RUTUILOVEX AI Assistant response');
+      const geminiReply = response.text?.trim();
+
+      if (geminiReply) {
+        return res.json({ reply: geminiReply });
+      }
+    } catch (geminiError) {
+      console.error('Gemini failed. Switching to Groq:', geminiError);
     }
+  }
+
+  try {
+    const groqReply = await generateWithGroq(systemInstruction, messages);
+    return res.json({ reply: groqReply });
+  } catch (groqError) {
+    console.error('Groq AI failed:', groqError);
+  }
+
+  return res.status(502).json({
+    error: 'All AI providers are currently unavailable. Please try again later.',
   });
+} catch (err) {
+  console.error('AI Assistant error:', err);
+  return res.status(502).json({
+    error: 'Unable to generate AI response.',
+  });
+}
 
   // 3. Automatic Enquiry Summary Extraction
   app.post('/api/ai/enquiry-summary', async (req: Request, res: Response) => {
