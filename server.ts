@@ -247,24 +247,27 @@ function getGeminiClient(): any {
 }
 
 
-function handleAiError(res: Response, err: unknown, fallbackContext: string) {
-  const errorObj = err as { status?: number; message?: string; code?: string };
-  const rawMessage = errorObj?.message || 'Unexpected AI service error';
-  const status = typeof errorObj?.status === 'number' ? errorObj.status : 500;
+function handleAiError(
+  res: Response,
+  err: unknown,
+  fallbackContext: string
+) {
+  const message =
+    err instanceof Error ? err.message : String(err);
 
-  if (status === 403 || rawMessage.includes('API_KEY_INVALID') || rawMessage.includes('PERMISSION_DENIED')) {
-    return res.status(403).json({
-      error: 'Gemini API authentication failed. Please check the GEMINI_API_KEY in Settings > Secrets.',
-    });
-  }
-  if (status === 429 || rawMessage.includes('RESOURCE_EXHAUSTED')) {
+  console.error(`[AI Provider Error - ${fallbackContext}]:`, message);
+
+  const match = message.match(/HTTP (\d{3})/);
+  const status = match ? Number(match[1]) : 502;
+
+  if (status === 429) {
     return res.status(429).json({
-      error: 'AI quota temporarily exceeded. Please retry in a moment or check your API billing tier.',
+      error: 'All available AI providers are currently rate limited. Please retry later.',
     });
   }
-  console.error(`[RUTUILOVEX AI Error - ${fallbackContext}]:`, rawMessage);
+
   return res.status(502).json({
-    error: `Unable to complete ${fallbackContext}. Please verify AI service configuration and try again.`,
+    error: `Unable to complete ${fallbackContext}. Please try again later.`,
   });
 }
 
