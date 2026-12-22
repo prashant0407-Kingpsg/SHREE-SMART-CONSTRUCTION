@@ -96,8 +96,32 @@ async function callCompatibleProvider(
     );
   }
 
-  const prompt = extractPrompt(contents);
-  const system = request.config?.systemInstruction;
+  const imageParts = contents?.parts?.filter(
+  (part: any) =>
+    part.inlineData?.mimeType?.startsWith('image/')
+) || [];
+
+const messageContent: any = imageParts.length
+  ? [
+      { type: 'text', text: prompt },
+      ...imageParts.map((part: any) => ({
+        type: 'image_url',
+        image_url: {
+          url: `data:${part.inlineData.mimeType};base64,${part.inlineData.data}`,
+        },
+      })),
+    ]
+  : prompt;
+
+const messages = [
+  ...(system
+    ? [{ role: 'system', content: system }]
+    : []),
+  {
+    role: 'user',
+    content: messageContent,
+  },
+];
 
   const jsonMode = Boolean(
     request.config?.responseMimeType === 'application/json'
@@ -111,19 +135,7 @@ async function callCompatibleProvider(
     },
     body: JSON.stringify({
       model,
-      messages: [
-        ...(system
-          ? [{ role: 'system', content: system }]
-          : []),
-        {
-          role: 'user',
-          content: prompt + (
-            jsonMode
-              ? '\n\nReturn ONLY valid JSON. Do not include markdown fences or explanations.'
-              : ''
-          ),
-        },
-      ],
+     messages,
       temperature: 0.3,
       ...(jsonMode
         ? { response_format: { type: 'json_object' } }
