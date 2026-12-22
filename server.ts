@@ -10,6 +10,9 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const MODEL_NAME = 'gemini-4-hydrogen';
+const DEFAULT_GROQ_MODEL = 'openai/gpt-oss-120b';
+const GEMINI_TIMEOUT_MS = 60000;
+const COMPATIBLE_TIMEOUT_MS = 45000;
 
 const ALLOWED_BLUEPRINT_MIMES = new Set([
   'application/pdf',
@@ -20,113 +23,213 @@ const ALLOWED_BLUEPRINT_MIMES = new Set([
 
 const MAX_BASE64_BYTES = 10 * 1024 * 1024; // 10MB decoded file cap
 
+
 type AIRequest = {
-  model?: string;
   contents: any;
   config?: any;
 };
 
+type AIResult = { text: string };
+
+type ProviderName = 'Gemini' | 'Groq' | 'FreeLLMAPI';
+
+class AIError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function env(name: string): string | undefined {
+  return process.env[name]?.trim() || undefined;
+}
+
+// FREELLM_BASE_URL may be either the API base (.../v1) or the full endpoint.
+function chatCompletionsUrl(base: string | undefined): string | undefined {
+  if (!base) return undefined;
+  const clean = base.replace(/\/+$/, '');
+  return clean.endsWith('/chat/completions') ? clean : `${clean}/chat/completions`;
+}
+
 function getProviderConfig() {
+  const geminiKey = env('GEMINI_API_KEY');
   return {
     gemini: {
-      key: process.env.GEMINI_API_KEY?.trim(),
-      model: process.env.GEMINI_MODEL?.trim() || MODEL_NAME,
+      key: geminiKey === 'MY_GEMINI_API_KEY' ? undefined : geminiKey,
+      model: env('GEMINI_MODEL') || MODEL_NAME,
     },
     groq: {
-      key: process.env.GROQ_API_KEY?.trim(),
-      model: process.env.GROQ_MODEL?.trim(),
+      key: env('GROQ_API_KEY'),
+      model: env('GROQ_MODEL') || DEFAULT_GROQ_MODEL,
+      visionModel: env('GROQ_VISION_MODEL'),
       url: 'https://api.groq.com/openai/v1/chat/completions',
     },
     free: {
-      key: process.env.FREELLM_API_KEY?.trim(),
-      model: process.env.FREELLM_MODEL?.trim(),
-      url: process.env.FREELLM_BASE_URL?.trim(),
+      key: env('FREELLM_API_KEY'),
+      model: env('FREELLM_MODEL'),
+      visionModel: env('FREELLM_VISION_MODEL'),
+      url: chatCompletionsUrl(env('FREELLM_BASE_URL')),
     },
   };
 }
 
-function extractPrompt(contents: any): string {
-  if (typeof contents === 'string') return contents;
-
-  if (Array.isArray(contents)) {
-    return contents.map((item: any) => {
-      const role = item.role || 'user';
-      const content = (item.parts || [])
-        .map((part: any) => part.text || '')
-        .join('\n');
-      return `${role}: ${content}`;
-    }).join('\n');
-  }
-
-  if (contents?.parts) {
-    return contents.parts
-      .filter((part: any) => part.text)
-      .map((part: any) => part.text)
-      .join('\n');
-  }
-
-  return String(contents ?? '');
+function isAiConfigured(): boolean {
+  const { gemini, groq, free } = getProviderConfig();
+  return Boolean(gemini.key || groq.key || (free.key && free.model && free.url));
 }
 
-function hasInlineFile(contents: any): boolean {
-  return Boolean(
-    contents?.parts?.some((part: any) => part.inlineData)
+function getInlineFiles(contents: any): Array<{ mimeType: string; data: string }> {
+  const items = Array.isArray(contents) ? contents : [contents];
+  return items.flatMap((item: any) =>
+    (item?.parts || []).filter((p: any) => p.inlineData).map((p: any) => p.inlineData)
   );
+}
+
+function partsToText(parts: any[] = []): string {
+  return parts.map((p: any) => p.text || '').filter(Boolean).join('\n');
+}
+
+// Gemini schemas use upper-case type names; JSON Schema uses lower-case.
+function toJsonSchema(schema: any): any {
+  const out: any = { type: String(schema.type).toLowerCase() };
+  if (schema.properties) {
+    out.properties = Object.fromEntries(
+      Object.entries(schema.properties).map(([k, v]) => [k, toJsonSchema(v)])
+    );
+  }
+  if (schema.items) out.items = toJsonSchema(schema.items);
+  if (schema.required) out.required = schema.required;
+  return out;
+}
+
+// Checks a parsed reply against the route's schema, so that a wrongly shaped
+// answer moves on to the next provider instead of reaching the frontend.
+function conform(value: any, schema: any, at = 'response'): any {
+  const type = String(schema.type).toLowerCase();
+  const fail = () => {
+    throw new Error(`Invalid JSON shape at ${at} (expected ${type})`);
+  };
+
+  if (type === 'string') {
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+    return typeof value === 'string' ? value : fail();
+  }
+  if (type === 'number') {
+    const n = typeof value === 'string' && value.trim() ? Number(value) : value;
+    return Number.isFinite(n) ? n : fail();
+  }
+  if (type === 'array') {
+    if (!Array.isArray(value)) return fail();
+    return value.map((v, i) => conform(v, schema.items, `${at}[${i}]`));
+  }
+  if (type === 'object') {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return fail();
+    const out: Record<string, any> = { ...value };
+    for (const [key, child] of Object.entries(schema.properties || {})) {
+      if (out[key] === undefined || out[key] === null) {
+        if (schema.required?.includes(key)) {
+          throw new Error(`Missing field ${at}.${key}`);
+        }
+        continue;
+      }
+      out[key] = conform(out[key], child, `${at}.${key}`);
+    }
+    return out;
+  }
+  return value;
+}
+
+function finalizeText(raw: unknown, request: AIRequest): AIResult {
+  if (typeof raw !== 'string') throw new Error('Empty response');
+  let text = raw.replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+  if (!text) throw new Error('Empty response');
+
+  if (request.config?.responseMimeType !== 'application/json') return { text };
+
+  text = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  let parsed: any = JSON.parse(text);
+  if (request.config.responseSchema) {
+    parsed = conform(parsed, request.config.responseSchema);
+  }
+  return { text: JSON.stringify(parsed) };
+}
+
+async function callGemini(key: string, model: string, request: AIRequest): Promise<AIResult> {
+  const gemini = new GoogleGenAI({
+    apiKey: key,
+    httpOptions: { timeout: GEMINI_TIMEOUT_MS },
+  });
+
+  const response = await generateWithRetry<any>(() =>
+    gemini.models.generateContent({
+      model,
+      contents: request.contents,
+      config: request.config,
+    })
+  );
+
+  return finalizeText(response.text, request);
+}
+
+function buildMessages(request: AIRequest) {
+  const { contents, config } = request;
+  const jsonMode = config?.responseMimeType === 'application/json';
+
+  // JSON mode on OpenAI-compatible APIs does not receive Gemini's schema and
+  // requires the word "JSON" in the messages, so both go in the system message.
+  const system = [
+    config?.systemInstruction,
+    jsonMode
+      ? 'Reply with a single valid JSON object only, with no markdown.' +
+        (config.responseSchema
+          ? ` It must match this JSON Schema:\n${JSON.stringify(toJsonSchema(config.responseSchema))}`
+          : '')
+      : '',
+  ].filter(Boolean).join('\n\n');
+
+  const messages: Array<{ role: string; content: any }> = system
+    ? [{ role: 'system', content: system }]
+    : [];
+
+  if (typeof contents === 'string') {
+    messages.push({ role: 'user', content: contents });
+  } else if (Array.isArray(contents)) {
+    // Keep the conversation as separate turns.
+    for (const item of contents) {
+      messages.push({
+        role: item.role === 'model' ? 'assistant' : 'user',
+        content: partsToText(item.parts),
+      });
+    }
+  } else {
+    const images = getInlineFiles(contents);
+    const prompt = partsToText(contents?.parts);
+    messages.push({
+      role: 'user',
+      content: images.length
+        ? [
+            { type: 'text', text: prompt },
+            ...images.map((file) => ({
+              type: 'image_url',
+              image_url: { url: `data:${file.mimeType};base64,${file.data}` },
+            })),
+          ]
+        : prompt,
+    });
+  }
+
+  return messages;
 }
 
 async function callCompatibleProvider(
+  provider: ProviderName,
   url: string,
   key: string,
   model: string,
-  request: AIRequest,
-  providerName: string
-) {
-  const contents = request.contents;
-  const prompt = extractPrompt(contents);
-  const system = request.config?.systemInstruction;
-  // Standard OpenAI-compatible chat APIs cannot be
-  // assumed to support PDF file input.
-  if (
-    hasInlineFile(contents) &&
-    contents.parts.some((p: any) =>
-      p.inlineData?.mimeType === 'application/pdf'
-    )
-  ) {
-    throw new Error(
-      `${providerName} PDF multimodal support is not configured.`
-    );
-  }
-
-  const imageParts = contents?.parts?.filter(
-  (part: any) =>
-    part.inlineData?.mimeType?.startsWith('image/')
-) || [];
-
-const messageContent: any = imageParts.length
-  ? [
-      { type: 'text', text: prompt },
-      ...imageParts.map((part: any) => ({
-        type: 'image_url',
-        image_url: {
-          url: `data:${part.inlineData.mimeType};base64,${part.inlineData.data}`,
-        },
-      })),
-    ]
-  : prompt;
-
-const messages = [
-  ...(system
-    ? [{ role: 'system', content: system }]
-    : []),
-  {
-    role: 'user',
-    content: messageContent,
-  },
-];
-
-  const jsonMode = Boolean(
-    request.config?.responseMimeType === 'application/json'
-  );
+  request: AIRequest
+): Promise<AIResult> {
+  const jsonMode = request.config?.responseMimeType === 'application/json';
 
   const response = await fetch(url, {
     method: 'POST',
@@ -136,135 +239,99 @@ const messages = [
     },
     body: JSON.stringify({
       model,
-     messages,
-      temperature: 0.3,
-      ...(jsonMode
-        ? { response_format: { type: 'json_object' } }
-        : {}),
+      messages: buildMessages(request),
+      temperature: jsonMode ? 0.3 : 0.7,
+      ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
+      ...(!jsonMode && provider === 'Groq' ? { max_completion_tokens: 2048 } : {}),
     }),
-    signal: AbortSignal.timeout(45000),
+    signal: AbortSignal.timeout(COMPATIBLE_TIMEOUT_MS),
   });
 
-  const data = await response.json().catch(() => ({}));
+  const data: any = await response.json().catch(() => ({}));
 
   if (!response.ok) {
-    throw new Error(
-      `${providerName} HTTP ${response.status}: ${
-        data.error?.message || 'Provider request failed'
-      }`
-    );
+    throw new AIError(data?.error?.message || 'Provider request failed', response.status);
   }
 
-  const result = data.choices?.[0]?.message?.content;
-
-  if (typeof result !== 'string' || !result.trim()) {
-    throw new Error(`${providerName} returned an empty response.`);
-  }
-
-  return { text: result };
+  return finalizeText(data?.choices?.[0]?.message?.content, request);
 }
 
-async function generateViaProviders(request: AIRequest) {
-  const providers = getProviderConfig();
-  const errors: string[] = [];
+// The single place where provider order and fallback are decided.
+async function generateAI(request: AIRequest): Promise<AIResult> {
+  const { gemini, groq, free } = getProviderConfig();
+  const files = getInlineFiles(request.contents);
+  const hasPdf = files.some((f) => f.mimeType === 'application/pdf');
+  const hasImage = files.some((f) => f.mimeType.startsWith('image/'));
 
-  // 1. Gemini - Primary
-  if (providers.gemini.key) {
+  const attempts: Array<{ name: ProviderName; run: () => Promise<AIResult> }> = [];
+
+  if (gemini.key) {
+    const key = gemini.key;
+    attempts.push({ name: 'Gemini', run: () => callGemini(key, gemini.model, request) });
+  }
+
+  const compatible = [
+    { name: 'Groq' as const, ...groq },
+    { name: 'FreeLLMAPI' as const, ...free },
+  ];
+
+  for (const { name, key, url, model, visionModel } of compatible) {
+    // PDFs are handled by Gemini only. Images need an explicit vision model.
+    const chosen = hasImage ? visionModel : model;
+    if (hasPdf || !key || !url || !chosen) continue;
+    attempts.push({
+      name,
+      run: () => callCompatibleProvider(name, url, key, chosen, request),
+    });
+  }
+
+  if (attempts.length === 0) {
+    if (files.length && isAiConfigured()) {
+      throw new AIError('No configured AI provider supports this file type.', 422);
+    }
+    throw new AIError('No AI provider is configured.', 503);
+  }
+
+  const statuses: number[] = [];
+
+  for (const { name, run } of attempts) {
     try {
-      const gemini = new GoogleGenAI({
-        apiKey: providers.gemini.key,
-      });
-
-      const response = await generateWithRetry(() =>
-        gemini.models.generateContent({
-          ...request,
-          model: providers.gemini.model,
-        })
-      );
-
-      console.log('[AI] Success: Gemini');
-      return response;
+      const result = await run();
+      console.log(`[AI] Success: ${name}`);
+      return result;
     } catch (error: any) {
-      errors.push(`Gemini: ${error.message}`);
-      console.warn('[AI] Gemini failed:', error.message);
+      statuses.push(Number(error?.status) || 502);
+      console.warn(`[AI] ${name} failed (${error?.status ?? 'no status'}):`, error?.message);
     }
   }
 
-  // 2. Groq - First fallback
-  if (providers.groq.key && providers.groq.model) {
-    try {
-      const response = await callCompatibleProvider(
-        providers.groq.url,
-        providers.groq.key,
-        providers.groq.model,
-        request,
-        'Groq'
-      );
-
-      console.log('[AI] Success: Groq');
-      return response;
-    } catch (error: any) {
-      errors.push(`Groq: ${error.message}`);
-      console.warn('[AI] Groq failed:', error.message);
-    }
-  }
-
-  // 3. FreeLLMAPI - Second fallback
-  if (
-    providers.free.key &&
-    providers.free.model &&
-    providers.free.url
-  ) {
-    try {
-      const response = await callCompatibleProvider(
-        providers.free.url,
-        providers.free.key,
-        providers.free.model,
-        request,
-        'FreeLLMAPI'
-      );
-
-      console.log('[AI] Success: FreeLLMAPI');
-      return response;
-    } catch (error: any) {
-      errors.push(`FreeLLMAPI: ${error.message}`);
-      console.warn('[AI] FreeLLMAPI failed:', error.message);
-    }
-  }
-
-  throw new Error(
-    `All configured AI providers failed. ${errors.join(' | ')}`
+  throw new AIError(
+    'All configured AI providers failed.',
+    statuses.every((s) => s === 429) ? 429 : 502
   );
 }
 
-// Compatible wrapper: keeps existing route call structure.
-function getGeminiClient(): any {
-  return {
-    models: {
-      generateContent: (request: AIRequest) =>
-        generateViaProviders(request),
-    },
-  };
-}
+// Sends clients a safe message; provider details stay in the server log.
+function handleAiError(res: Response, err: unknown, fallbackContext: string) {
+  console.error(
+    `[AI Error - ${fallbackContext}]:`,
+    err instanceof Error ? err.message : String(err)
+  );
 
-
-function handleAiError(
-  res: Response,
-  err: unknown,
-  fallbackContext: string
-) {
-  const message =
-    err instanceof Error ? err.message : String(err);
-
-  console.error(`[AI Provider Error - ${fallbackContext}]:`, message);
-
-  const match = message.match(/HTTP (\d{3})/);
-  const status = match ? Number(match[1]) : 502;
+  const status = err instanceof AIError ? err.status : 502;
 
   if (status === 429) {
     return res.status(429).json({
       error: 'All available AI providers are currently rate limited. Please retry later.',
     });
+  }
+  if (status === 422) {
+    return res.status(422).json({
+      error: 'This file type cannot be processed right now. Please upload a PNG, JPG or WebP image, or try again later.',
+    });
+  }
+  if (status === 503) {
+    return res.status(503).json({ error: 'The AI service is not configured yet.' });
   }
 
   return res.status(502).json({
@@ -295,68 +362,13 @@ function sanitizeString(val: unknown, maxLen: number): string {
   return val.trim().slice(0, maxLen);
 }
 
-async function generateWithGroq(
-  systemInstruction: string,
-  messages: ChatMessageInput[]
-): Promise<string> {
-  const apiKey = process.env.GROQ_API_KEY?.trim();
-  const model = process.env.GROQ_MODEL?.trim() || 'openai/gpt-oss-120b';
-
-  if (!apiKey) {
-    throw new Error('GROQ_API_KEY is not configured');
-  }
-
-  const response = await fetch(
-    'https://api.groq.com/openai/v1/chat/completions',
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          { role: 'system', content: systemInstruction },
-          ...messages.map((m) => ({
-            role: m.role === 'assistant' ? 'assistant' : 'user',
-            content: m.content,
-          })),
-        ],
-        temperature: 0.7,
-        max_completion_tokens: 2048,
-      }),
-      signal: AbortSignal.timeout(30000),
-    }
-  );
-
-  if (!response.ok) {
-    const errorText = await response.text();
-    throw new Error(`Groq API error ${response.status}: ${errorText}`);
-  }
-
-  const data = await response.json() as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-
-  const reply = data.choices?.[0]?.message?.content?.trim();
-
-  if (!reply) {
-    throw new Error('Groq returned an empty response');
-  }
-
-  return reply;
-}
-
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '16mb' }));
 
   // 1. Health & Capability Check (never exposes keys)
   app.get('/api/health', (_req: Request, res: Response) => {
-    const aiConfigured = Boolean(
-      process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim() !== 'MY_GEMINI_API_KEY'
-    );
+    const aiConfigured = isAiConfigured();
     res.json({
       status: 'ok',
       platform: 'SHREE DATTA CONSTRUCTIONS — AI Smart Construction Platform',
@@ -372,8 +384,7 @@ async function startServer() {
   });
 
 // 2. SHREE AI Assistant (Marathi, Hindi & English Customer Support + Civil/Design Guidance)
-app.post('/api/ai/assistant', async (req: Request, res: Response) => {
-  const ai = getGeminiClient();
+  app.post('/api/ai/assistant', async (req: Request, res: Response) => {
     const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
     const language = sanitizeString(req.body?.language, 10) || 'en';
     const projectContext = sanitizeString(req.body?.projectContext, 800);
@@ -431,60 +442,22 @@ ${projectContext ? `\nAdditional context from user's workspace:\n${projectContex
       parts: [{ text: m.content }],
     }));
 
-   try {
-  const response = await ai.models.generateContent({
-    model: MODEL_NAME,
-    contents,
-    config: {
-      systemInstruction,
-    },
-  });
-
-  const reply = response.text?.trim();
-
-  if (!reply) {
-    throw new Error('AI provider returned an empty response.');
-  }
-
-  return res.json({ reply });
-
-      const geminiReply = response.text?.trim();
-
-      if (geminiReply) {
-        return res.json({ reply: geminiReply });
-      }
-    } catch (geminiError) {
-      console.error('Gemini failed. Switching to Groq:', geminiError);
+    try {
+      const response = await generateAI({ contents, config: { systemInstruction } });
+      return res.json({ reply: response.text });
+    } catch (err) {
+      return handleAiError(res, err, 'AI Assistant response');
     }
-  }
-
-  try {
-    const groqReply = await generateWithGroq(systemInstruction, messages);
-    return res.json({ reply: groqReply });
-  } catch (groqError) {
-    console.error('Groq AI failed:', groqError);
-  }
-
-  return res.status(502).json({
-    error: 'All AI providers are currently unavailable. Please try again later.',
   });
-} catch (err) {
-  console.error('AI Assistant error:', err);
-  return res.status(502).json({
-    error: 'Unable to generate AI response.',
-  });
-}
 
   // 3. Automatic Enquiry Summary Extraction
   app.post('/api/ai/enquiry-summary', async (req: Request, res: Response) => {
-    const ai = getGeminiClient();
-    
     const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
     const language = sanitizeString(req.body?.language, 10) || 'en';
     const transcript = rawMessages
       .slice(-20)
-      .map((m: { role?: string; content?: string }) =>
-        `${m.role === 'assistant' ? 'RUTUILOVEX AI' : 'Client'}: ${sanitizeString(m.content, 1200)}`
+      .map((m: { role?: string; content?: string } | null) =>
+        `${m?.role === 'assistant' ? 'RUTUILOVEX AI' : 'Client'}: ${sanitizeString(m?.content, 1200)}`
       )
       .join('\n');
 
@@ -493,9 +466,7 @@ ${projectContext ? `\nAdditional context from user's workspace:\n${projectContex
     }
 
     try {
-      const response = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: MODEL_NAME,
+      const response = await generateAI({
           contents: `Analyze this customer support conversation for SHREE DATTA CONSTRUCTIONS and extract a structured engineering & sales enquiry summary. Use "Not specified" for any field not mentioned by the client. Output concise English suitable for the civil engineering desk (add a brief note if the client conversed in ${language}).\n\nTranscript:\n${transcript}`,
           config: {
             responseMimeType: 'application/json',
@@ -535,8 +506,7 @@ ${projectContext ? `\nAdditional context from user's workspace:\n${projectContex
               ],
             },
           },
-        })
-      );
+      });
 
       const parsed = JSON.parse((response.text ?? '{}').trim());
       return res.json({ summary: parsed });
@@ -547,8 +517,6 @@ ${projectContext ? `\nAdditional context from user's workspace:\n${projectContex
 
   // 4. SHREE Design Studio (Interior, Exterior, Colour Combination, House Plan Generator)
   app.post('/api/ai/design-concept', async (req: Request, res: Response) => {
-    const ai = getGeminiClient();
-
     const mode = sanitizeString(req.body?.mode, 30);
 
     try {
@@ -568,9 +536,7 @@ Additional Preferences: ${notes || 'Climate responsive, warm gold & neutral natu
 
 Provide concrete Indian materials, lighting design, spatial elements, realistic indicative cost per sq.ft in INR, and actionable engineering tips.`;
 
-        const response = await generateWithRetry(() =>
-          ai.models.generateContent({
-            model: MODEL_NAME,
+        const response = await generateAI({
             contents: prompt,
             config: {
               responseMimeType: 'application/json',
@@ -607,8 +573,7 @@ Provide concrete Indian materials, lighting design, spatial elements, realistic 
                 ],
               },
             },
-          })
-        );
+        });
 
         return res.json({ result: JSON.parse((response.text ?? '{}').trim()) });
       }
@@ -621,9 +586,7 @@ Provide concrete Indian materials, lighting design, spatial elements, realistic 
         const prompt = `Generate 3 distinct, production-ready architectural colour combinations for "${space}" with mood "${mood}" and lighting "${lighting}".
 For each palette provide 5 valid 6-digit hex colors assigned to architectural surfaces (Primary Wall, Secondary Surface, Cladding/Wood Accent, Trim/Ceiling, Metal/Gold Hardware), plus paint finish guidance (e.g. Exterior Weather-Shield Matte, Royale Emulsion).`;
 
-        const response = await generateWithRetry(() =>
-          ai.models.generateContent({
-            model: MODEL_NAME,
+        const response = await generateAI({
             contents: prompt,
             config: {
               responseMimeType: 'application/json',
@@ -658,8 +621,7 @@ For each palette provide 5 valid 6-digit hex colors assigned to architectural su
                 required: ['palettes'],
               },
             },
-          })
-        );
+        });
 
         return res.json({ result: JSON.parse((response.text ?? '{}').trim()) });
       }
@@ -683,9 +645,7 @@ Rules for coordinates:
 - Include essential rooms (Living/Drawing Room, Dining, Kitchen, Master Bedroom, Bedroom 2, Bathrooms, Staircase/Foyer, Parking/Porch).
 - Zone must be one of: "public", "private", "service", "circulation", "outdoor".`;
 
-        const response = await generateWithRetry(() =>
-          ai.models.generateContent({
-            model: MODEL_NAME,
+        const response = await generateAI({
             contents: prompt,
             config: {
               responseMimeType: 'application/json',
@@ -722,8 +682,7 @@ Rules for coordinates:
                 ],
               },
             },
-          })
-        );
+        });
 
         return res.json({ result: JSON.parse((response.text ?? '{}').trim()) });
       }
@@ -736,9 +695,6 @@ Rules for coordinates:
 
   // 5. Blueprint PDF / Image Reader (Multimodal Gemini Analysis)
   app.post('/api/ai/blueprint-reader', async (req: Request, res: Response) => {
-    const ai = getGeminiClient();
-   
-
     const fileName = sanitizeString(req.body?.fileName, 140) || 'blueprint';
     const mimeType = sanitizeString(req.body?.mimeType, 60);
     const base64Data = typeof req.body?.base64Data === 'string' ? req.body.base64Data.trim() : '';
@@ -775,9 +731,7 @@ Extract:
 - Potential design risks or missing details to verify before construction
 - Preliminary material/BOQ planning hints`;
 
-      const response = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: MODEL_NAME,
+      const response = await generateAI({
           contents: {
             parts: [
               {
@@ -826,8 +780,7 @@ Extract:
               ],
             },
           },
-        })
-      );
+      });
 
       return res.json({ analysis: JSON.parse((response.text ?? '{}').trim()) });
     } catch (err) {
@@ -837,15 +790,11 @@ Extract:
 
   // 6. SHREE Data Intelligence AI Brief (Analyzes current dashboard dataset transparently)
   app.post('/api/ai/analytics-brief', async (req: Request, res: Response) => {
-    const ai = getGeminiClient();
-    
     const scopeLabel = sanitizeString(req.body?.scopeLabel, 100) || 'All Sample Projects';
     const metricsSummary = sanitizeString(JSON.stringify(req.body?.metrics ?? {}), 3500);
 
     try {
-      const response = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: MODEL_NAME,
+      const response = await generateAI({
           contents: `You are the Construction Operations Analyst for SHREE DATTA CONSTRUCTIONS.
 Review the following clearly labelled SAMPLE portfolio analytics metrics for "${scopeLabel}" and produce a crisp executive brief covering cost control, material wastage mitigation, labour productivity levers, and project delay risk actions. Explicitly state that conclusions are derived from the loaded sample dataset and ready for live ERP sync.
 
@@ -870,8 +819,7 @@ Data:\n${metricsSummary}`,
               ],
             },
           },
-        })
-      );
+      });
 
       return res.json({ brief: JSON.parse((response.text ?? '{}').trim()) });
     } catch (err) {
@@ -890,7 +838,9 @@ Data:\n${metricsSummary}`,
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('*', (_req: Request, res: Response) => {
+    // SPA fallback that works on both Express 4 and 5 (Express 5 rejects '*').
+    app.use((req: Request, res: Response, next) => {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return next();
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
