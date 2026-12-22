@@ -431,18 +431,22 @@ ${projectContext ? `\nAdditional context from user's workspace:\n${projectContex
       parts: [{ text: m.content }],
     }));
 
-    try {
-  if (ai) {
-    try {
-      const response = await generateWithRetry(() =>
-        ai.models.generateContent({
-          model: MODEL_NAME,
-          contents,
-          config: {
-            systemInstruction,
-          },
-        })
-      );
+   try {
+  const response = await ai.models.generateContent({
+    model: MODEL_NAME,
+    contents,
+    config: {
+      systemInstruction,
+    },
+  });
+
+  const reply = response.text?.trim();
+
+  if (!reply) {
+    throw new Error('AI provider returned an empty response.');
+  }
+
+  return res.json({ reply });
 
       const geminiReply = response.text?.trim();
 
