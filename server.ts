@@ -469,12 +469,7 @@ ${projectContext ? `\nAdditional context from user's workspace:\n${projectContex
   // 3. Automatic Enquiry Summary Extraction
   app.post('/api/ai/enquiry-summary', async (req: Request, res: Response) => {
     const ai = getGeminiClient();
-    if (!ai) {
-      return res.status(503).json({
-        error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets to generate AI enquiry summaries.',
-      });
-    }
-
+    
     const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
     const language = sanitizeString(req.body?.language, 10) || 'en';
     const transcript = rawMessages
@@ -544,11 +539,6 @@ ${projectContext ? `\nAdditional context from user's workspace:\n${projectContex
   // 4. SHREE Design Studio (Interior, Exterior, Colour Combination, House Plan Generator)
   app.post('/api/ai/design-concept', async (req: Request, res: Response) => {
     const ai = getGeminiClient();
-    if (!ai) {
-      return res.status(503).json({
-        error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets to generate AI design concepts.',
-      });
-    }
 
     const mode = sanitizeString(req.body?.mode, 30);
 
@@ -738,11 +728,7 @@ Rules for coordinates:
   // 5. Blueprint PDF / Image Reader (Multimodal Gemini Analysis)
   app.post('/api/ai/blueprint-reader', async (req: Request, res: Response) => {
     const ai = getGeminiClient();
-    if (!ai) {
-      return res.status(503).json({
-        error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets to analyze blueprints.',
-      });
-    }
+   
 
     const fileName = sanitizeString(req.body?.fileName, 140) || 'blueprint';
     const mimeType = sanitizeString(req.body?.mimeType, 60);
@@ -843,12 +829,7 @@ Extract:
   // 6. SHREE Data Intelligence AI Brief (Analyzes current dashboard dataset transparently)
   app.post('/api/ai/analytics-brief', async (req: Request, res: Response) => {
     const ai = getGeminiClient();
-    if (!ai) {
-      return res.status(503).json({
-        error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets for AI analytics insights.',
-      });
-    }
-
+    
     const scopeLabel = sanitizeString(req.body?.scopeLabel, 100) || 'All Sample Projects';
     const metricsSummary = sanitizeString(JSON.stringify(req.body?.metrics ?? {}), 3500);
 
