@@ -20,20 +20,220 @@ const ALLOWED_BLUEPRINT_MIMES = new Set([
 
 const MAX_BASE64_BYTES = 10 * 1024 * 1024; // 10MB decoded file cap
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
-  }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
+type AIRequest = {
+  model?: string;
+  contents: any;
+  config?: any;
+};
+
+function getProviderConfig() {
+  return {
+    gemini: {
+      key: process.env.GEMINI_API_KEY?.trim(),
+      model: process.env.GEMINI_MODEL?.trim() || MODEL_NAME,
     },
-  });
+    groq: {
+      key: process.env.GROQ_API_KEY?.trim(),
+      model: process.env.GROQ_MODEL?.trim(),
+      url: 'https://api.groq.com/openai/v1/chat/completions',
+    },
+    free: {
+      key: process.env.FREELLM_API_KEY?.trim(),
+      model: process.env.FREELLM_MODEL?.trim(),
+      url: process.env.FREELLM_BASE_URL?.trim(),
+    },
+  };
 }
+
+function extractPrompt(contents: any): string {
+  if (typeof contents === 'string') return contents;
+
+  if (Array.isArray(contents)) {
+    return contents.map((item: any) => {
+      const role = item.role || 'user';
+      const content = (item.parts || [])
+        .map((part: any) => part.text || '')
+        .join('\n');
+      return `${role}: ${content}`;
+    }).join('\n');
+  }
+
+  if (contents?.parts) {
+    return contents.parts
+      .filter((part: any) => part.text)
+      .map((part: any) => part.text)
+      .join('\n');
+  }
+
+  return String(contents ?? '');
+}
+
+function hasInlineFile(contents: any): boolean {
+  return Boolean(
+    contents?.parts?.some((part: any) => part.inlineData)
+  );
+}
+
+async function callCompatibleProvider(
+  url: string,
+  key: string,
+  model: string,
+  request: AIRequest,
+  providerName: string
+) {
+  const contents = request.contents;
+
+  // Standard OpenAI-compatible chat APIs cannot be
+  // assumed to support PDF file input.
+  if (
+    hasInlineFile(contents) &&
+    contents.parts.some((p: any) =>
+      p.inlineData?.mimeType === 'application/pdf'
+    )
+  ) {
+    throw new Error(
+      `${providerName} PDF multimodal support is not configured.`
+    );
+  }
+
+  const prompt = extractPrompt(contents);
+  const system = request.config?.systemInstruction;
+
+  const jsonMode = Boolean(
+    request.config?.responseMimeType === 'application/json'
+  );
+
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${key}`,
+    },
+    body: JSON.stringify({
+      model,
+      messages: [
+        ...(system
+          ? [{ role: 'system', content: system }]
+          : []),
+        {
+          role: 'user',
+          content: prompt + (
+            jsonMode
+              ? '\n\nReturn ONLY valid JSON. Do not include markdown fences or explanations.'
+              : ''
+          ),
+        },
+      ],
+      temperature: 0.3,
+      ...(jsonMode
+        ? { response_format: { type: 'json_object' } }
+        : {}),
+    }),
+    signal: AbortSignal.timeout(45000),
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(
+      `${providerName} HTTP ${response.status}: ${
+        data.error?.message || 'Provider request failed'
+      }`
+    );
+  }
+
+  const result = data.choices?.[0]?.message?.content;
+
+  if (typeof result !== 'string' || !result.trim()) {
+    throw new Error(`${providerName} returned an empty response.`);
+  }
+
+  return { text: result };
+}
+
+async function generateViaProviders(request: AIRequest) {
+  const providers = getProviderConfig();
+  const errors: string[] = [];
+
+  // 1. Gemini - Primary
+  if (providers.gemini.key) {
+    try {
+      const gemini = new GoogleGenAI({
+        apiKey: providers.gemini.key,
+      });
+
+      const response = await generateWithRetry(() =>
+        gemini.models.generateContent({
+          ...request,
+          model: providers.gemini.model,
+        })
+      );
+
+      console.log('[AI] Success: Gemini');
+      return response;
+    } catch (error: any) {
+      errors.push(`Gemini: ${error.message}`);
+      console.warn('[AI] Gemini failed:', error.message);
+    }
+  }
+
+  // 2. Groq - First fallback
+  if (providers.groq.key && providers.groq.model) {
+    try {
+      const response = await callCompatibleProvider(
+        providers.groq.url,
+        providers.groq.key,
+        providers.groq.model,
+        request,
+        'Groq'
+      );
+
+      console.log('[AI] Success: Groq');
+      return response;
+    } catch (error: any) {
+      errors.push(`Groq: ${error.message}`);
+      console.warn('[AI] Groq failed:', error.message);
+    }
+  }
+
+  // 3. FreeLLMAPI - Second fallback
+  if (
+    providers.free.key &&
+    providers.free.model &&
+    providers.free.url
+  ) {
+    try {
+      const response = await callCompatibleProvider(
+        providers.free.url,
+        providers.free.key,
+        providers.free.model,
+        request,
+        'FreeLLMAPI'
+      );
+
+      console.log('[AI] Success: FreeLLMAPI');
+      return response;
+    } catch (error: any) {
+      errors.push(`FreeLLMAPI: ${error.message}`);
+      console.warn('[AI] FreeLLMAPI failed:', error.message);
+    }
+  }
+
+  throw new Error(
+    `All configured AI providers failed. ${errors.join(' | ')}`
+  );
+}
+
+// Compatible wrapper: keeps existing route call structure.
+function getGeminiClient(): any {
+  return {
+    models: {
+      generateContent: (request: AIRequest) =>
+        generateViaProviders(request),
+    },
+  };
+}
+
 
 function handleAiError(res: Response, err: unknown, fallbackContext: string) {
   const errorObj = err as { status?: number; message?: string; code?: string };
