@@ -82,7 +82,8 @@ async function callCompatibleProvider(
   providerName: string
 ) {
   const contents = request.contents;
-
+  const prompt = extractPrompt(contents);
+  const system = request.config?.systemInstruction;
   // Standard OpenAI-compatible chat APIs cannot be
   // assumed to support PDF file input.
   if (
@@ -370,7 +371,8 @@ async function startServer() {
     });
   });
 
-  // 2. SHREE AI Assistant (Marathi, Hindi & English Customer Support + Civil/Design Guidance)
+// 2. SHREE AI Assistant (Marathi, Hindi & English Customer Support + Civil/Design Guidance)
+app.post('/api/ai/assistant', async (req: Request, res: Response) => {
   const ai = getGeminiClient();
     const rawMessages = Array.isArray(req.body?.messages) ? req.body.messages : [];
     const language = sanitizeString(req.body?.language, 10) || 'en';
